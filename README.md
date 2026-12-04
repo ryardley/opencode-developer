@@ -6,7 +6,9 @@ For each ready (non-epic) ticket, `ralph` runs `opencode run` once to
 implement it and once to verify it (the verifier must end with
 `VERDICT: PASS`), then `tk close`s the ticket and commits `feat: <title>`.
 On a failed verification it retries with the verifier's reason fed back, up
-to `RALPH_MAX_ATTEMPTS` (default 3), then stops. Logs go to `.ralph/logs/`.
+to `RALPH_MAX_ATTEMPTS` (default 3). When attempts are exhausted it runs a
+diagnosis pass over the final failure log, saves it to
+`.ralph/logs/<ticket>-diagnosis.md`, and stops. Logs go to `.ralph/logs/`.
 
 The whole thing is a Nix flake so it runs anywhere with nix: `tk` and
 `opencode` are provided, and opencode runs inside a sandbox.
@@ -95,6 +97,19 @@ ralph pw-4hz9     # one ticket
 
 Env (same as before): `RALPH_MAX_ATTEMPTS` (3), `RALPH_MAX_ITERATIONS` (100),
 `RALPH_MODEL`, `RALPH_AGENT`.
+
+### Diagnosing failures
+
+When a ticket fails all `RALPH_MAX_ATTEMPTS` attempts, ralph runs one more
+`opencode run` to read the final failed stage's log and work out why it
+failed. The diagnosis is printed, saved to
+`.ralph/logs/<ticket>-diagnosis.md`, and the ticket is left `in_progress`.
+
+Because `tk ready` includes `in_progress` tickets, running `ralph` again
+(with or without the ticket id) picks the ticket back up and feeds the saved
+diagnosis into its first implementer attempt. The file is removed when the
+ticket passes, so it only exists after a real failure. This fits a workflow
+where you commit the failed work as a WIP commit and re-run `ralph`.
 
 ### Archiving closed tickets
 

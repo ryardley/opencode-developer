@@ -8,8 +8,11 @@
 #   4. on pass: `tk close <id>` and `git commit -m "feat: <title>"`
 #
 # On FAIL it retries up to RALPH_MAX_ATTEMPTS, feeding the verifier's reason
-# into the next implementer run. Exhausted attempts leave the ticket
-# `in_progress` and abort the run.
+# into the next implementer run. When attempts are exhausted it runs a
+# diagnosis pass over the final failure log, saves it to
+# .ralph/logs/<ticket>-diagnosis.md, leaves the ticket `in_progress`, and
+# aborts the run. A later run of the same ticket feeds that diagnosis into
+# its first implementer attempt.
 #
 # Run this inside the devenv shell (needs `tk` and `opencode` on PATH).
 set -euo pipefail
@@ -33,6 +36,9 @@ For each ticket:
   opencode run  # verify (must end "VERDICT: PASS")
   tk close <id> && git commit -m "feat: <title>"
 
+On exhausted attempts:
+  opencode run  # diagnose the final failure, saved to .ralph/logs/<id>-diagnosis.md
+
 Env:
   RALPH_MAX_ATTEMPTS   implement+verify attempts per ticket (default 3)
   RALPH_MAX_ITERATIONS total tickets processed before stopping (default 100)
@@ -40,6 +46,7 @@ Env:
   RALPH_AGENT          agent for opencode run (default: opencode default)
 
 Logs: .ralph/logs/<ticket>-<attempt>-<implement|verify>.log
+      .ralph/logs/<ticket>-diagnosis.{log,md}
       .ralph/run-<timestamp>.log
 EOF
 }
@@ -156,6 +163,18 @@ verdict_reason() {
   fi
 }
 
+diagnosis_reason() {
+  local dlog="$1" flog="$2" line
+  line=$(grep -E 'DIAGNOSIS:' "$dlog" 2>/dev/null | tail -1)
+  if [[ -n "$line" ]]; then
+    echo "$line"
+    sed -n '/DIAGNOSIS:/,$p' "$dlog" 2>/dev/null | tail -20
+  else
+    verdict_reason "$flog"
+  fi
+  return 0
+}
+
 run_opencode() {
   local role="$1" prompt="$2" log="$3" id="$4" attempt="$5"
   local args=(run --auto)
@@ -166,8 +185,23 @@ run_opencode() {
   return "${PIPESTATUS[0]}"
 }
 
+run_diagnose() {
+  local id="$1" title="$2" role="$3" failed_log="$4" attempt="$5"
+  local dlog="$LOGDIR/$id-diagnosis.log" dprompt rc
+  echo "  [$id] diagnosing $role failure (log: $dlog)" >&2
+  dprompt=$(diagnose_prompt "$id" "$title" "$role" "$failed_log")
+  set +e
+  run_opencode diagnose "$dprompt" "$dlog" "$id" "$attempt" >&2
+  rc=$?
+  set -e
+  if (( rc != 0 )); then
+    echo "  [$id] diagnose run exited non-zero/timeout (rc=$rc); falling back to log tail" >&2
+  fi
+  diagnosis_reason "$dlog" "$failed_log"
+}
+
 implementer_prompt() {
-  local id="$1" title="$2" attempt="$3" reason="$4"
+  local id="$1" title="$2" attempt="$3" reason="$4" prior_diagnosis="$5"
   cat <<EOF
 You are implementing tk ticket $id: $title in this repository.
 
@@ -179,6 +213,9 @@ Steps:
 5. Update specs/docs only where the ticket explicitly requires it.
 6. Do NOT run tk status commands (start/close/status) and do NOT git commit. The orchestrator handles those.
 7. Work only inside the repository root: $ROOT
+
+Diagnosis from a previous ralph run (if any):
+$([ "$attempt" -eq 1 ] && printf '%s' "${prior_diagnosis:-none}" || printf 'none')
 
 Verifier feedback from the last attempt:
 $([ "$attempt" -gt 1 ] && printf '%s' "$reason" || printf 'none (first attempt)')
@@ -202,10 +239,29 @@ Steps:
 EOF
 }
 
+diagnose_prompt() {
+  local id="$1" title="$2" role="$3" log="$4"
+  cat <<EOF
+A ralph stage failed for tk ticket $id: $title.
+
+Failed stage: $role
+Full output log: $log
+
+Steps:
+1. Read the log file above (it may be long; read the tail and search for errors).
+2. Read **/AGENTS.md and run \`tk show $id\` for context if useful.
+3. Work out the root cause: what failed, the key error lines, and a concrete next step.
+4. Do NOT modify any files, do NOT run tk status commands, do NOT git commit.
+5. End your final message with exactly one line:
+   "DIAGNOSIS: <concise root cause and concrete next step>"
+EOF
+}
+
 process_ticket() {
   local id="$1" attempt rc iprompt vprompt ilog vlog verdict reason pass
-  local title
+  local title prior_diagnosis diagnosis_file last_role last_log
   title=$(ticket_title "$id")
+  diagnosis_file="$LOGDIR/$id-diagnosis.md"
 
   if (( DRY_RUN )); then
     echo "  (dry-run) would: tk start $id; opencode implement; opencode verify; tk close; git commit -m \"feat: $title\""
@@ -215,14 +271,22 @@ process_ticket() {
   echo "== start $id ($title)"
   tk start "$id" >/dev/null
 
+  prior_diagnosis=""
+  if [[ -f "$diagnosis_file" ]]; then
+    prior_diagnosis=$(cat "$diagnosis_file")
+    echo "  [$id] using diagnosis from a previous failure ($diagnosis_file)"
+  fi
+
   pass=0
   reason=""
+  last_role=""
+  last_log=""
   for attempt in $(seq 1 "$MAX_ATTEMPTS"); do
     ilog="$LOGDIR/$id-$attempt-implement.log"
     vlog="$LOGDIR/$id-$attempt-verify.log"
 
     echo "  [$id] attempt $attempt/$MAX_ATTEMPTS: implement (log: $ilog)"
-    iprompt=$(implementer_prompt "$id" "$title" "$attempt" "$reason")
+    iprompt=$(implementer_prompt "$id" "$title" "$attempt" "$reason" "$prior_diagnosis")
     set +e
     run_opencode implement "$iprompt" "$ilog" "$id" "$attempt"
     rc=$?
@@ -230,6 +294,8 @@ process_ticket() {
     if (( rc != 0 )); then
       echo "  [$id] implementer exited non-zero/timeout (rc=$rc); see $ilog"
       reason="implementer process exited non-zero (rc=$rc) or timed out; see $ilog"
+      last_role="implement"
+      last_log="$ilog"
       continue
     fi
 
@@ -249,11 +315,14 @@ process_ticket() {
       break
     fi
     reason=$(verdict_reason "$vlog")
+    last_role="verify"
+    last_log="$vlog"
     echo "  [$id] verification FAILED: $reason"
   done
 
   if (( pass )); then
     echo "  [$id] PASS"
+    rm -f "$diagnosis_file"
     tk close "$id" >/dev/null
     git add -A
     git commit -q -m "feat: $title"
@@ -261,6 +330,11 @@ process_ticket() {
     CLOSED_COUNT=$((CLOSED_COUNT + 1))
   else
     echo "  [$id] FAILED after $MAX_ATTEMPTS attempts; left in_progress" >&2
+    if [[ -n "$last_log" ]]; then
+      reason=$(run_diagnose "$id" "$title" "$last_role" "$last_log" "$MAX_ATTEMPTS")
+      printf '%s\n' "$reason" > "$diagnosis_file"
+      echo "  [$id] diagnosis: $reason" >&2
+    fi
     return 1
   fi
 }
