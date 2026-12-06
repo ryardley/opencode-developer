@@ -129,64 +129,73 @@
               sandboxPath = pkgs.lib.makeBinPath (sandboxPackages ++ [ pkgs.bashInteractive ]);
               sidecarPort =
                 if containerSidecar != null then (containerSidecar.port or 2375) else null;
+              sandboxed = sbx.mkSandbox {
+                pkg = llm-agents.packages.${system}.opencode;
+                binName = "opencode";
+                outName = "opencode";
+                allowedPackages = sandboxPackages;
+                # opencode's own state (sessions, db) is left to the masked home:
+                # writable and ephemeral, discarded at exit. Nothing on the host is
+                # written outside the project directory.
+                rwDirs = [ ];
+                # The whole store is bound read-only so the devenv profile's
+                # binaries and their libraries resolve. This exposes every
+                # package in the store, not just the ones on PATH.
+                roDirs = [ "$HOME/.config/opencode" "/nix/store" ];
+                roFiles = [
+                  "$HOME/.local/share/opencode/auth.json"
+                  # The auth file is a symlink to a secrets path that differs per
+                  # host. The wrapper below resolves it on the host and exports
+                  # SANDBOX_AUTH_PATH; the launcher expands that here, so the
+                  # sandbox permits the real target without hardcoding a path.
+                  "$SANDBOX_AUTH_PATH"
+                ];
+                # The container sidecar's API is a host-local TCP service. Only
+                # allow its port when the caller opted in, so a host without the
+                # sidecar does not get a broken podman or an open port.
+                allowedHostPorts = pkgs.lib.optional (containerSidecar != null) sidecarPort;
+                env = {
+                  # opencode's CLI talks to its local background service over
+                  # loopback; it must bypass the filtering proxy.
+                  NO_PROXY = "localhost,127.0.0.1,::1";
+                  OPENCODE_ENABLE_EXA = "1";
+                  OPENCODE_WEBSEARCH_PROVIDER = "exa";
+                  # Prepend the active devenv profile (set by `devenv shell`) so
+                  # the repo's tools are on PATH, then the sandbox's fixed
+                  # toolchain. The profile is empty when not launched from a
+                  # devenv shell.
+                  PATH = "\${DEVENV_PROFILE:+$DEVENV_PROFILE/bin:}${sandboxPath}";
+                  # The sandbox masks $HOME, so git cannot read the host's global
+                  # gitconfig and `git commit` would fail with no declared
+                  # identity. Resolve the identity from the host's git config at
+                  # launch and pass it in as env vars. The values are shell
+                  # expressions expanded on the host before the sandbox starts.
+                  # Override by passing extraEnv or setting user.name/user.email.
+                  GIT_AUTHOR_NAME = "\"$(git config user.name)\"";
+                  GIT_AUTHOR_EMAIL = "\"$(git config user.email)\"";
+                  GIT_COMMITTER_NAME = "\"$(git config user.name)\"";
+                  GIT_COMMITTER_EMAIL = "\"$(git config user.email)\"";
+                } // pkgs.lib.optionalAttrs (containerSidecar != null) {
+                  # The sandbox reaches the sidecar's API through allowedHostPorts
+                  # above; loopback is in NO_PROXY, so the connection bypasses the
+                  # filtering proxy.
+                  CONTAINER_HOST = "tcp://127.0.0.1:${toString sidecarPort}";
+                } // extraEnv;
+                allowedDomains = baseAllowedDomains
+                  // builtins.listToAttrs (map (d: {
+                    name = d;
+                    value = "*";
+                  }) extraAllowedDomains);
+              };
             in
-            sbx.mkSandbox {
-              pkg = llm-agents.packages.${system}.opencode;
-              binName = "opencode";
-              outName = "opencode";
-              allowedPackages = sandboxPackages;
-              # opencode's own state (sessions, db) is left to the masked home:
-              # writable and ephemeral, discarded at exit. Nothing on the host is
-              # written outside the project directory.
-              rwDirs = [ ];
-              # The whole store is bound read-only so the devenv profile's
-              # binaries and their libraries resolve. This exposes every
-              # package in the store, not just the ones on PATH.
-              roDirs = [ "$HOME/.config/opencode" "/nix/store" ];
-              roFiles = [
-                "$HOME/.local/share/opencode/auth.json"
-                # The auth file is a symlink to a secrets path that differs per
-                # host. Resolve it at launch so the sandbox permits the real
-                # target without hardcoding an environment-specific path.
-                "\"$(readlink -f \"$HOME/.local/share/opencode/auth.json\")\""
-              ];
-              # The container sidecar's API is a host-local TCP service. Only
-              # allow its port when the caller opted in, so a host without the
-              # sidecar does not get a broken podman or an open port.
-              allowedHostPorts = pkgs.lib.optional (containerSidecar != null) sidecarPort;
-              env = {
-                # opencode's CLI talks to its local background service over
-                # loopback; it must bypass the filtering proxy.
-                NO_PROXY = "localhost,127.0.0.1,::1";
-                OPENCODE_ENABLE_EXA = "1";
-                OPENCODE_WEBSEARCH_PROVIDER = "exa";
-                # Prepend the active devenv profile (set by `devenv shell`) so
-                # the repo's tools are on PATH, then the sandbox's fixed
-                # toolchain. The profile is empty when not launched from a
-                # devenv shell.
-                PATH = "\${DEVENV_PROFILE:+$DEVENV_PROFILE/bin:}${sandboxPath}";
-                # The sandbox masks $HOME, so git cannot read the host's global
-                # gitconfig and `git commit` would fail with no declared
-                # identity. Resolve the identity from the host's git config at
-                # launch and pass it in as env vars. The values are shell
-                # expressions expanded on the host before the sandbox starts.
-                # Override by passing extraEnv or setting user.name/user.email.
-                GIT_AUTHOR_NAME = "\"$(git config user.name)\"";
-                GIT_AUTHOR_EMAIL = "\"$(git config user.email)\"";
-                GIT_COMMITTER_NAME = "\"$(git config user.name)\"";
-                GIT_COMMITTER_EMAIL = "\"$(git config user.email)\"";
-              } // pkgs.lib.optionalAttrs (containerSidecar != null) {
-                # The sandbox reaches the sidecar's API through allowedHostPorts
-                # above; loopback is in NO_PROXY, so the connection bypasses the
-                # filtering proxy.
-                CONTAINER_HOST = "tcp://127.0.0.1:${toString sidecarPort}";
-              } // extraEnv;
-              allowedDomains = baseAllowedDomains
-                // builtins.listToAttrs (map (d: {
-                  name = d;
-                  value = "*";
-                }) extraAllowedDomains);
-            };
+            # Wrap the sandbox launcher so the auth symlink is resolved on the
+            # host and exported into the launcher's environment. The launcher
+            # expands $SANDBOX_AUTH_PATH in roFiles, permitting the real target
+            # without hardcoding an environment-specific secrets path.
+            pkgs.runCommand "opencode" { nativeBuildInputs = [ pkgs.makeWrapper ]; } ''
+              makeWrapper ${sandboxed}/bin/opencode $out/bin/opencode \
+                --run 'export SANDBOX_AUTH_PATH="$(${pkgs.coreutils}/bin/readlink -f "$HOME/.local/share/opencode/auth.json")"'
+            '';
 
           mkRalph = opencode: pkgs.runCommand "ralph" {
             nativeBuildInputs = with pkgs; [ makeWrapper ];
