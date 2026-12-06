@@ -134,22 +134,19 @@
                 binName = "opencode";
                 outName = "opencode";
                 allowedPackages = sandboxPackages;
-                # opencode's own state (sessions, db) is left to the masked home:
-                # writable and ephemeral, discarded at exit. Nothing on the host is
-                # written outside the project directory.
-                rwDirs = [ ];
+                # When the host auth file is a symlink, the wrapper copies it
+                # into a temp data dir and points XDG_DATA_HOME at it (the
+                # launcher refuses symlinks to non-nix-store paths). When it is
+                # a real file, the wrapper binds it directly and leaves
+                # XDG_DATA_HOME at the sandbox's ephemeral home. The temp dir is
+                # bound read-write so opencode can write its state, and removed
+                # when the wrapper exits.
+                rwDirs = [ "$SANDBOX_DATA_DIR" ];
                 # The whole store is bound read-only so the devenv profile's
                 # binaries and their libraries resolve. This exposes every
                 # package in the store, not just the ones on PATH.
                 roDirs = [ "$HOME/.config/opencode" "/nix/store" ];
-                roFiles = [
-                  "$HOME/.local/share/opencode/auth.json"
-                  # The auth file is a symlink to a secrets path that differs per
-                  # host. The wrapper below resolves it on the host and exports
-                  # SANDBOX_AUTH_PATH; the launcher expands that here, so the
-                  # sandbox permits the real target without hardcoding a path.
-                  "$SANDBOX_AUTH_PATH"
-                ];
+                roFiles = [ "$SANDBOX_AUTH_FILE" ];
                 # The container sidecar's API is a host-local TCP service. Only
                 # allow its port when the caller opted in, so a host without the
                 # sidecar does not get a broken podman or an open port.
@@ -160,6 +157,10 @@
                   NO_PROXY = "localhost,127.0.0.1,::1";
                   OPENCODE_ENABLE_EXA = "1";
                   OPENCODE_WEBSEARCH_PROVIDER = "exa";
+                  # The wrapper sets this to a temp dir holding a copy of the
+                  # host auth file when it is a symlink, or to the default data
+                  # dir when it is a real file.
+                  XDG_DATA_HOME = "$SANDBOX_XDG_DATA_HOME";
                   # Prepend the active devenv profile (set by `devenv shell`) so
                   # the repo's tools are on PATH, then the sandbox's fixed
                   # toolchain. The profile is empty when not launched from a
@@ -187,14 +188,34 @@
                     value = "*";
                   }) extraAllowedDomains);
               };
+              # The launcher refuses symlinks to non-nix-store paths, so when
+              # the host auth file is a symlink the wrapper copies its target
+              # into a temp data dir and points XDG_DATA_HOME at it. A real file
+              # is bound directly and opencode keeps its default data dir. The
+              # temp dir is removed when the wrapper exits.
+              wrapper = pkgs.writeShellScript "opencode-wrapper" ''
+                set -uo pipefail
+                host_data_home="''${XDG_DATA_HOME:-$HOME/.local/share}"
+                auth_link="$host_data_home/opencode/auth.json"
+                data_dir=$(${pkgs.coreutils}/bin/mktemp -d) || exit 1
+                trap '${pkgs.coreutils}/bin/rm -rf "$data_dir"' EXIT
+                if [ -L "$auth_link" ]; then
+                  ${pkgs.coreutils}/bin/mkdir -p "$data_dir/opencode"
+                  ${pkgs.coreutils}/bin/cp "$(${pkgs.coreutils}/bin/readlink -f "$auth_link")" "$data_dir/opencode/auth.json"
+                  ${pkgs.coreutils}/bin/chmod 600 "$data_dir/opencode/auth.json"
+                  export SANDBOX_AUTH_FILE="$data_dir/opencode/auth.json"
+                  export SANDBOX_XDG_DATA_HOME="$data_dir"
+                else
+                  export SANDBOX_AUTH_FILE="$auth_link"
+                  export SANDBOX_XDG_DATA_HOME="$host_data_home"
+                fi
+                export SANDBOX_DATA_DIR="$data_dir"
+                ${sandboxed}/bin/opencode "$@"
+              '';
             in
-            # Wrap the sandbox launcher so the auth symlink is resolved on the
-            # host and exported into the launcher's environment. The launcher
-            # expands $SANDBOX_AUTH_PATH in roFiles, permitting the real target
-            # without hardcoding an environment-specific secrets path.
-            pkgs.runCommand "opencode" { nativeBuildInputs = [ pkgs.makeWrapper ]; } ''
-              makeWrapper ${sandboxed}/bin/opencode $out/bin/opencode \
-                --run 'export SANDBOX_AUTH_PATH="$(${pkgs.coreutils}/bin/readlink -f "$HOME/.local/share/opencode/auth.json")"'
+            pkgs.runCommand "opencode" { } ''
+              mkdir -p $out/bin
+              install -m 0755 ${wrapper} $out/bin/opencode
             '';
 
           mkRalph = opencode: pkgs.runCommand "ralph" {
