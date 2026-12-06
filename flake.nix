@@ -145,6 +145,10 @@
               roDirs = [ "$HOME/.config/opencode" "/nix/store" ];
               roFiles = [
                 "$HOME/.local/share/opencode/auth.json"
+                # The auth file is a symlink to a secrets path that differs per
+                # host. Resolve it at launch so the sandbox permits the real
+                # target without hardcoding an environment-specific path.
+                "\"$(readlink -f \"$HOME/.local/share/opencode/auth.json\")\""
               ];
               # The container sidecar's API is a host-local TCP service. Only
               # allow its port when the caller opted in, so a host without the
